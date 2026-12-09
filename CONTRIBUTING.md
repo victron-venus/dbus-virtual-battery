@@ -1,66 +1,64 @@
-# Contributing to dbus-mqtt-battery
+# Contributing to dbus-virtual-battery
 
-Thank you for your interest in contributing!
+Computes a virtual battery view on Venus OS for installations without a physical BMS.
 
-## How to Contribute
+## Reports and discussion
 
-### Reporting Bugs
+Use [GitHub Issues](https://github.com/victron-venus/dbus-virtual-battery/issues) for bugs, enhancements and design discussion. Search existing reports first. English reports and pull requests are welcome. Include the version or commit, platform, sanitized configuration, reproduction steps, expected behavior and actual behavior. Do not include credentials, personal data or private capture files. Use [SECURITY.md](SECURITY.md) for confidential vulnerability reports.
 
-1. Check existing [issues](https://github.com/victron-venus/dbus-mqtt-battery/issues) to avoid duplicates
-2. Use the bug report template
-3. Include:
-   - Venus OS version
-   - ESP32 firmware version
-   - BMS model and count
-   - MQTT broker details
-   - Relevant logs
+## Proposing a change
 
-### Suggesting Features
+1. Fork or clone the repository over HTTPS and create a topic branch from the default branch.
+2. Keep the change focused and explain the problem and observable behavior in a pull request.
+3. Follow the existing language style and checked-in formatter/linter configuration. Resolve new warnings; explain any narrowly scoped exception with evidence.
+4. Add automated tests for major new functionality and regression tests for corrected bugs. Cover rejected input, unavailable dependencies and relevant failure paths as well as successful input.
+5. Update user-facing configuration/interface documentation and release notes for changed behavior. Record upgrade impact and any public vulnerability identifier when applicable.
+6. Report the exact checks run, their results and any checks that were not run. Wait for required CI and reviewer approval before merging.
 
-1. Open a feature request issue
-2. Describe the use case
-3. Explain why it would benefit others
+Contributions must be compatible with [LICENSE](LICENSE). Preserve third-party copyright and license notices; do not copy code without compatible redistribution rights.
 
-### Pull Requests
+## Local validation
 
-1. Fork the repository
-2. Create a feature branch: `git checkout -b feature/my-feature`
-3. Make your changes
-4. Test on actual Venus OS hardware if possible
-5. Run linter: `ruff check .`
-6. Commit with clear messages
-7. Push and create a Pull Request
+### Dependency updates
 
-### Code Style
+Dependabot uses the [`uv` ecosystem](https://docs.github.com/en/code-security/reference/supply-chain-security/supported-ecosystems-and-repositories)
+so an update includes both `pyproject.toml` and `uv.lock`. Keep those files in the
+same pull request. For a manual update, change the intended constraint and run
+`uv lock --python 3.12.13 --upgrade-package PACKAGE==VERSION`; inspect the diff
+for unrelated upgrades. Run `uv lock --check --python 3.12.13` before the local
+validation below. Installation uses `--locked` and must fail if the manifest and
+lock disagree; CI does not rewrite the lock.
 
-- Follow PEP 8
-- Use meaningful variable names
-- Add comments for complex logic
-- Keep functions focused and small
+Install local test dependencies with `bash scripts/ci.sh --install`, then run `bash scripts/ci.sh`. The script is the authoritative local entry point for the checks and tool versions; inspect it and the checked-in dependency manifests before installing prerequisites. Use an isolated development environment.
 
-### Testing
-
-- Test with actual JBD BMS hardware
-- Verify MQTT communication
-- Check D-Bus service registration
-- Verify data in VRM Portal / GUI
-
-## Development Setup
+For the shared Python checks, use uv 0.12.18 and the checked-in lock without resolving newer packages:
 
 ```bash
-# Clone
-git clone https://github.com/victron-venus/dbus-mqtt-battery.git
-cd dbus-mqtt-battery
-
-# Test locally (requires MQTT broker)
-python3 dbus-mqtt-battery.py --broker <IP> --batteries 4
+uv sync --locked --extra test --python 3.12.13
+.venv/bin/python -m ruff check .
+.venv/bin/python -m ruff format --check .
+.venv/bin/python -m pytest tests/ .github/workflow-tests/ .github/release-tests/ --cov=. --cov-report=xml --cov-report=term-missing --cov-fail-under=80
 ```
 
-## Questions?
+The real Bandit discovery tests also run in the separate security-gate environment, which installs its pinned scanner; the Python test environment alone does not replace that gate.
 
-- Open a [Discussion](https://github.com/victron-venus/dbus-mqtt-battery/discussions)
-- Ask on [Victron Community](https://community.victronenergy.com/)
+Automated tests use mocks or controlled fixtures where available. A passing unit test does not establish hardware safety. Describe any physical-device test separately, including firmware, configuration and expected rollback. Never run installation, deployment, Terraform apply or actuator commands merely to validate a documentation change.
 
-## License
+## Source and interfaces
 
-By contributing, you agree that your contributions will be licensed under the MIT License.
+- [dbus-virtual-battery.py](dbus-virtual-battery.py)
+- [requirements.txt](requirements.txt)
+
+See [README.md](README.md) for acquisition, configuration and usage, and [the evidence index](docs/openssf-evidence.md) for the public development-process references.
+
+## Test and regression policy
+
+A new or changed feature needs automated tests of its observable behavior. Bugfixes should add a regression test that fails on the affected version and passes with the fix, including relevant rejected input and failure recovery. When a meaningful automated test is infeasible, explain why in the pull request and record the manual validation and remaining risk. Do not add tests that merely assert the implementation's current text.
+
+The maintenance floor is regression evidence for at least half of the bugs fixed in the previous six months; the intended practice is to cover every reproducible defect. Include CI, installer and release defects in that review. Dependency updates without an identified defect are not automatically bugfixes. A test added later may be linked with its actual addition date; never imply that it existed when the fix landed. Keep [the evidence ledger](docs/evidence/regressions-2026-10-12.json) current.
+
+Run the combined suite in this document; application tests alone do not cover the release tooling. Preserve the 80% statement threshold and explain all exclusions. See [quality and build evidence](docs/quality-and-build.md), [governance](GOVERNANCE.md) and the [roadmap](ROADMAP.md).
+
+## Coding standards
+
+Python follows [PEP 8](https://peps.python.org/pep-0008/) as implemented by the checked-in Ruff lint/format configuration. Formatter output is the project convention where it differs from optional PEP 8 layout suggestions. Keep shell changes consistent with the existing interpreter, quote variable expansions, and validate shell syntax; do not introduce Bash syntax into generated POSIX service scripts. Python runtime warnings fail the automated test suite.
