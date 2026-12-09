@@ -90,14 +90,17 @@ except ModuleNotFoundError as error:
 from vedbus import VeDbusService
 
 # This service reports its own release, independently of shared helper versions.
-VERSION = "2.7.7"
+VERSION = "2.7.16"
 
 # Logging setup
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-# Data timeout (seconds) - if no update for this long, consider source offline
+# Native sources own their Connected contract. MQTT sources additionally publish
+# host-monotonic measurement timestamps: polling D-Bus never renews those samples.
 DATA_TIMEOUT = 30.0
+DEFAULT_CHAIN_SUFFIXES = ("mqtt_chain1", "mqtt_chain2")
+DISCOVERY_INTERVAL = 5.0
 
 # Default battery capacity per chain (Ah) - used for SoC calculation
 DEFAULT_CHAIN_CAPACITY = 280.0  # 4x 70Ah batteries in series
@@ -108,30 +111,8 @@ TIME_TO_GO_CAP_SECONDS = 7 * 24 * 3600
 CHARGE_DISCHARGE_THRESHOLD_A = 0.5
 
 
-def calculate_virtual_battery(
-    smartshunt_voltage: float | None,
-    smartshunt_current: float | None,
-    chains: list[dict],
-    chain_capacity: float,
-) -> dict:
-    """Pure calculator: derive virtual battery values from sources.
-
-    Each chain dict: {voltage: float|None, current: float|None, soc: float|None}.
-    """
-    if smartshunt_voltage is None or smartshunt_current is None:
-        return {
-            "voltage": None,
-            "current": None,
-            "power": None,
-            "soc": None,
-            "soc_valid": False,
-            "cell_voltage": None,
-            "consumed_ah": None,
-            "remaining_capacity": None,
-            "time_to_go": None,
-            "status": "SmartShunt missing",
-        }
-
+def _chain_totals(chains):
+    """Accumulate valid chain measurements in their original iteration order."""
     chain_current_total = 0.0
     chain_voltage_sum = 0.0
     chains_with_voltage = 0
@@ -146,10 +127,64 @@ def calculate_virtual_battery(
         if voltage is not None and voltage > 0:
             chain_voltage_sum += voltage
             chains_with_voltage += 1
-        if soc is not None and soc >= 0:
+        if soc is not None and math.isfinite(soc) and 0 <= soc <= 100:
             chain_soc_values.append(soc)
+    return chain_current_total, chain_voltage_sum, chains_with_voltage, chain_soc_values
 
-    virtual_current = smartshunt_current - chain_current_total
+
+def _calculate_time_to_go(virtual_current, remaining_capacity, chain_capacity):
+    """Apply the existing charge/discharge thresholds and duration cap."""
+    if (
+        virtual_current is not None
+        and remaining_capacity is not None
+        and virtual_current < -CHARGE_DISCHARGE_THRESHOLD_A
+        and remaining_capacity > 0
+    ):
+        hours = remaining_capacity / abs(virtual_current)
+        time_to_go = int(min(hours, TIME_TO_GO_CAP_SECONDS / 3600) * 3600)
+    elif (
+        virtual_current is not None
+        and remaining_capacity is not None
+        and virtual_current > CHARGE_DISCHARGE_THRESHOLD_A
+        and chain_capacity > remaining_capacity
+    ):
+        hours = (chain_capacity - remaining_capacity) / virtual_current
+        time_to_go = int(min(hours, TIME_TO_GO_CAP_SECONDS / 3600) * 3600)
+    else:
+        time_to_go = None
+    return time_to_go
+
+
+def _chains_have_measurements(chains):
+    """Require finite voltage and current from every configured chain."""
+    return bool(chains) and all(
+        chain.get("voltage") is not None
+        and math.isfinite(chain["voltage"])
+        and chain["voltage"] > 0
+        and chain.get("current") is not None
+        and math.isfinite(chain["current"])
+        for chain in chains
+    )
+
+
+def _invalid_calculation(status):
+    """Never publish nonfinite derived values as a valid battery sample."""
+    return {
+        "voltage": None,
+        "current": None,
+        "power": None,
+        "soc": None,
+        "soc_valid": False,
+        "cell_voltage": None,
+        "consumed_ah": None,
+        "remaining_capacity": None,
+        "time_to_go": None,
+        "status": status,
+    }
+
+
+def _electrical_values(chain_voltage_sum, chains_with_voltage, virtual_current):
+    """Derive voltage, power and per-cell voltage from the same chain totals."""
     virtual_voltage = (
         chain_voltage_sum / chains_with_voltage if chains_with_voltage > 0 else None
     )
@@ -163,8 +198,46 @@ def calculate_virtual_battery(
         if virtual_voltage is not None and virtual_voltage > 0
         else None
     )
+    return virtual_voltage, virtual_power, cell_voltage
+
+
+def calculate_virtual_battery(
+    smartshunt_voltage: float | None,
+    smartshunt_current: float | None,
+    chains: list[dict],
+    chain_capacity: float,
+) -> dict:
+    """Pure calculator: derive virtual battery values from sources.
+
+    Each chain dict: {voltage: float|None, current: float|None, soc: float|None}.
+    """
+    shunt_valid = (
+        smartshunt_voltage is not None
+        and math.isfinite(smartshunt_voltage)
+        and smartshunt_voltage > 0
+        and smartshunt_current is not None
+        and math.isfinite(smartshunt_current)
+    )
+    chains_valid = _chains_have_measurements(chains)
+    if not shunt_valid or not chains_valid:
+        return _invalid_calculation(
+            "SmartShunt missing" if not shunt_valid else "Chain data missing"
+        )
+    if not math.isfinite(chain_capacity) or chain_capacity <= 0:
+        return _invalid_calculation("Invalid chain capacity")
+
+    chain_current_total, chain_voltage_sum, chains_with_voltage, chain_soc_values = (
+        _chain_totals(chains)
+    )
+
+    virtual_current = smartshunt_current - chain_current_total
+    virtual_voltage, virtual_power, cell_voltage = _electrical_values(
+        chain_voltage_sum, chains_with_voltage, virtual_current
+    )
     virtual_soc = (
-        sum(chain_soc_values) / len(chain_soc_values) if chain_soc_values else None
+        sum(chain_soc_values) / len(chain_soc_values)
+        if chains and len(chain_soc_values) == len(chains)
+        else None
     )
 
     if virtual_soc is not None:
@@ -174,24 +247,21 @@ def calculate_virtual_battery(
         consumed_ah = None
         remaining_capacity = None
 
-    if (
-        virtual_current is not None
-        and remaining_capacity is not None
-        and virtual_current < -CHARGE_DISCHARGE_THRESHOLD_A
-        and remaining_capacity > 0
-    ):
-        hours = remaining_capacity / abs(virtual_current)
-        time_to_go = min(int(hours * 3600), TIME_TO_GO_CAP_SECONDS)
-    elif (
-        virtual_current is not None
-        and remaining_capacity is not None
-        and virtual_current > CHARGE_DISCHARGE_THRESHOLD_A
-        and chain_capacity > remaining_capacity
-    ):
-        hours = (chain_capacity - remaining_capacity) / virtual_current
-        time_to_go = min(int(hours * 3600), TIME_TO_GO_CAP_SECONDS)
-    else:
-        time_to_go = None
+    derived = (
+        virtual_current,
+        virtual_voltage,
+        virtual_power,
+        cell_voltage,
+        virtual_soc,
+        consumed_ah,
+        remaining_capacity,
+    )
+    if any(value is not None and not math.isfinite(value) for value in derived):
+        return _invalid_calculation("Calculation overflow")
+
+    time_to_go = _calculate_time_to_go(
+        virtual_current, remaining_capacity, chain_capacity
+    )
 
     return {
         "voltage": virtual_voltage,
@@ -208,6 +278,15 @@ def calculate_virtual_battery(
 
 
 PATH_CONNECTED = "/Connected"
+PATH_CAPACITY = "/Capacity"
+PATH_DATA_COMPLETE = "/Info/DataComplete"
+PATH_CONSUMED_AMPHOURS = "/ConsumedAmphours"
+PATH_TIME_TO_GO = "/TimeToGo"
+PATH_MIN_CELL_VOLTAGE = "/System/MinCellVoltage"
+PATH_MAX_CELL_VOLTAGE = "/System/MaxCellVoltage"
+PATH_VOLTAGE_SUM = "/Voltages/Sum"
+PATH_VOLTAGE_DIFF = "/Voltages/Diff"
+PATH_CUSTOM_NAME = "/CustomName"
 
 
 class SourceStatus:
@@ -217,7 +296,8 @@ class SourceStatus:
         self.name = name
         self.service = service
         self.online = False
-        self.last_seen = 0.0
+        self.last_read = 0.0
+        self.sample_age: float | None = None
         self.voltage: float | None = None
         self.current: float | None = None
         self.soc: float | None = None
@@ -264,6 +344,23 @@ class DbusReader:
 
         return self._connect()
 
+    def _handle_read_error(self, service, path, e):
+        """Invalidate a lost connection while leaving missing objects nonfatal."""
+        error_str = str(e)
+        if "UnknownObject" not in error_str and "NameHasNoOwner" not in error_str:
+            # Connection might be broken
+            conn_lost_markers = (
+                "Connection refused",
+                "org.freedesktop.DBus.Error.Disconnected",
+            )
+            if any(m in error_str for m in conn_lost_markers):
+                logger.warning("D-Bus connection lost, will reconnect")
+                self.bus = None
+                self._cache.clear()
+                self._cache_time.clear()
+            else:
+                logger.debug("D-Bus error reading %s%s: %s", service, path, e)
+
     def get_value(self, service: str, path: str) -> float | None:
         """Get a value from D-Bus service"""
         if not self._ensure_connected():
@@ -304,20 +401,7 @@ class DbusReader:
             return value
 
         except dbus.exceptions.DBusException as e:
-            error_str = str(e)
-            if "UnknownObject" not in error_str and "NameHasNoOwner" not in error_str:
-                # Connection might be broken
-                conn_lost_markers = (
-                    "Connection refused",
-                    "org.freedesktop.DBus.Error.Disconnected",
-                )
-                if any(m in error_str for m in conn_lost_markers):
-                    logger.warning("D-Bus connection lost, will reconnect")
-                    self.bus = None
-                    self._cache.clear()
-                    self._cache_time.clear()
-                else:
-                    logger.debug("D-Bus error reading %s%s: %s", service, path, e)
+            self._handle_read_error(service, path, e)
             return None
 
     def service_exists(self, service: str) -> bool:
@@ -329,6 +413,56 @@ class DbusReader:
             return True
         except dbus.exceptions.DBusException:
             return False
+
+    def get_snapshot(self, service: str) -> dict[str, float | None] | None:
+        """Read one coherent BusItem snapshot, without the individual-path cache."""
+        if not self._ensure_connected():
+            return None
+        try:
+            items = self.bus.get_object(service, "/").GetItems()
+            if not isinstance(items, dict):
+                return None
+            values = {}
+            for path, item in items.items():
+                raw = item.get("Value") if isinstance(item, dict) else None
+                try:
+                    number = float(raw)
+                    values[str(path)] = number if math.isfinite(number) else None
+                except (TypeError, ValueError, OverflowError):
+                    values[str(path)] = None
+            return values
+        except dbus.exceptions.DBusException as exc:
+            if any(
+                marker in str(exc)
+                for marker in (
+                    "Connection refused",
+                    "org.freedesktop.DBus.Error.Disconnected",
+                )
+            ):
+                self.bus = None
+                self._cache.clear()
+                self._cache_time.clear()
+            return None
+
+    def get_product_name(self, suffix: str) -> str | None:
+        """Identify hardware by its product, not a changeable USB port name."""
+        if not self._ensure_connected():
+            return None
+        try:
+            value = self.bus.get_object(
+                f"com.victronenergy.battery.{suffix}", "/ProductName"
+            ).GetValue()
+            return str(value) if isinstance(value, str) else None
+        except dbus.exceptions.DBusException:
+            return None
+
+    def invalidate_source(self, service: str) -> None:
+        """Do not mix prior poll values with a newly connected source."""
+        # Snapshot keys before removing entries from this same dictionary.
+        for key in list(self._cache):
+            if key.startswith(service + "/"):
+                self._cache.pop(key, None)
+                self._cache_time.pop(key, None)
 
     def list_battery_services(
         self, pattern: str = "mqtt_chain", exclude_self: str | None = None
@@ -374,31 +508,27 @@ class VirtualBatteryService:
         self.device_instance = device_instance
         self.product_name = product_name
         self.chain_capacity = chain_capacity
+        self._smartshunt_index = smartshunt_index
+        self._last_discovery = None
 
         # Auto-discover SmartShunt if not provided
         if smartshunt_suffix is None:
             smartshunt_suffix = self._discover_smartshunt(smartshunt_index)
             if smartshunt_suffix is None:
-                logger.warning(
-                    "No SmartShunt found on D-Bus - will run in fallback mode (no chains subtracted)"
-                )
+                logger.warning("No SmartShunt found on D-Bus - waiting for the source")
             else:
                 logger.info("Auto-discovered SmartShunt: %s", smartshunt_suffix)
 
-        # Allow chain_suffixes=None to mean "auto-discover", but ignore empty list
-        if chain_suffixes is None or len(chain_suffixes) == 0:
-            # Auto-discover ALL battery services on D-Bus, excluding this virtual_chain service and the SmartShunt
-            discovered = self.dbus_reader.list_battery_services(
-                pattern="", exclude_self="virtual_chain"
-            )
-            # Also exclude smartshunt_suffix since it's handled separately
-            if smartshunt_suffix:
-                chain_suffixes = [s for s in discovered if s != smartshunt_suffix]
-            else:
-                chain_suffixes = discovered
-            logger.info("Auto-discovered chain services: %s", chain_suffixes)
-        else:
-            logger.info("Using provided chain suffixes: %s", chain_suffixes)
+        # Membership is configuration, not the subset that won the boot race.
+        # Never subtract an aggregate BMS service or silently omit a late chain.
+        if chain_suffixes is None:
+            chain_suffixes = list(DEFAULT_CHAIN_SUFFIXES)
+        if not chain_suffixes or len(set(chain_suffixes)) != len(chain_suffixes):
+            raise ValueError("Specify a nonempty list of distinct chain suffixes")
+        if "virtual_chain" in chain_suffixes or smartshunt_suffix in chain_suffixes:
+            raise ValueError("A chain cannot be the SmartShunt or this virtual battery")
+        self._chain_suffixes = tuple(chain_suffixes)
+        logger.info("Required chain services: %s", chain_suffixes)
 
         # Track data sources
         self.smartshunt = SourceStatus(
@@ -431,45 +561,40 @@ class VirtualBatteryService:
         logger.info("Chain sources to subtract: %s", [c.service for c in self.chains])
 
     def _discover_smartshunt(self, index: int = 0) -> str | None:
-        """Auto-discover SmartShunt services on D-Bus.
-        Looks for services that are likely SmartShunts (ttyUSB*, ttyACM*, ve_bus, etc.)
-        Returns the suffix at the given index, or None if not found.
-        """
-        # Common SmartShunt/service patterns
-        smartshunt_patterns = [
-            "ttyUSB",
-            "ttyACM",
-            "ve_bus",
-            "ve.can",
-            "smartshunt",
-            "shunt",
-        ]
+        """Select a positively identified shunt; a serial BMS is not a shunt."""
         all_services = self.dbus_reader.list_battery_services(
             pattern="", exclude_self="virtual_chain"
         )
 
-        # Filter for likely SmartShunt services
         candidates = [
             s
             for s in all_services
-            if any(p.lower() in s.lower() for p in smartshunt_patterns)
+            if "shunt" in (self.dbus_reader.get_product_name(s) or "").lower()
         ]
 
-        # If no candidates match patterns, fall back to all services (already excludes virtual_chain)
-        if not candidates:
-            candidates = all_services
-
-        if not candidates:
+        candidates = [
+            s for s in candidates if s not in getattr(self, "_chain_suffixes", ())
+        ]
+        if not candidates or index < 0 or index >= len(candidates):
             return None
+        return candidates[index]
 
-        if index < len(candidates):
-            return candidates[index]
-        logger.warning(
-            "SmartShunt index %d out of range (found %d), using first",
-            index,
-            len(candidates),
-        )
-        return candidates[0]
+    def _rediscover_missing_smartshunt(self) -> None:
+        """Retry initial discovery; retain a selected identity through outages."""
+        if self.smartshunt.service:
+            return
+        now = monotonic()
+        if (
+            self._last_discovery is not None
+            and now - self._last_discovery < DISCOVERY_INTERVAL
+        ):
+            return
+        self._last_discovery = now
+        suffix = self._discover_smartshunt(self._smartshunt_index)
+        if suffix is not None:
+            self.smartshunt_suffix = suffix
+            self.smartshunt.service = f"com.victronenergy.battery.{suffix}"
+            logger.info("Discovered delayed SmartShunt: %s", suffix)
 
     def _setup_paths(self):
         """Setup D-Bus paths for Victron GUI v2 compatibility"""
@@ -485,16 +610,19 @@ class VirtualBatteryService:
             hardware_version="Virtual BMS",
             product_id=0xB035,
         )
+        # Older installed helpers default this path to 1. Override before the
+        # service name becomes visible, not after the first polling interval.
+        self._dbusservice[PATH_CONNECTED] = 0
 
         # DC measurements (without formatting for simplicity)
         setup_dbus_paths_dc(self._dbusservice, include_formats=False)
 
         # Capacity and state
         self._dbusservice.add_path("/Soc", None)
-        self._dbusservice.add_path("/Capacity", self.chain_capacity)
+        self._dbusservice.add_path(PATH_CAPACITY, None)
         self._dbusservice.add_path("/InstalledCapacity", self.chain_capacity)
-        self._dbusservice.add_path("/ConsumedAmphours", None)
-        self._dbusservice.add_path("/TimeToGo", None, writeable=True)
+        self._dbusservice.add_path(PATH_CONSUMED_AMPHOURS, None)
+        self._dbusservice.add_path(PATH_TIME_TO_GO, None, writeable=True)
 
         # System info - shows source availability
         # Battery system configuration for GUI v2
@@ -515,25 +643,25 @@ class VirtualBatteryService:
 
         # Cell voltage (estimated from total voltage / 16 cells)
         # Virtual battery cannot provide per-cell voltages, only estimated average
-        self._dbusservice.add_path("/System/MinCellVoltage", None)
-        self._dbusservice.add_path("/System/MaxCellVoltage", None)
+        self._dbusservice.add_path(PATH_MIN_CELL_VOLTAGE, None)
+        self._dbusservice.add_path(PATH_MAX_CELL_VOLTAGE, None)
         self._dbusservice.add_path("/System/MinVoltageCellId", "N/A (Virtual)")
         self._dbusservice.add_path("/System/MaxVoltageCellId", "N/A (Virtual)")
 
         # Estimated cell voltages (dbus-serialbattery format: /Voltages/Cell1..Cell16)
         for i in range(1, 17):
             self._dbusservice.add_path(f"/Voltages/Cell{i}", None)
-        self._dbusservice.add_path("/Voltages/Sum", None)
-        self._dbusservice.add_path("/Voltages/Diff", None)
+        self._dbusservice.add_path(PATH_VOLTAGE_SUM, None)
+        self._dbusservice.add_path(PATH_VOLTAGE_DIFF, None)
 
         # Custom status info - shows which sources are online/offline
         self._dbusservice.add_path("/Info/SourceStatus", "Initializing...")
-        self._dbusservice.add_path("/Info/DataComplete", 0)
+        self._dbusservice.add_path(PATH_DATA_COMPLETE, 0)
         self._dbusservice.add_path("/Info/MissingSources", "")
 
         # Charge/discharge status (depends on source availability)
-        self._dbusservice.add_path("/Io/AllowToCharge", 1)
-        self._dbusservice.add_path("/Io/AllowToDischarge", 1)
+        self._dbusservice.add_path("/Io/AllowToCharge", None)
+        self._dbusservice.add_path("/Io/AllowToDischarge", None)
 
         # Alarms
         self._dbusservice.add_path("/Alarms/LowVoltage", 0)
@@ -544,33 +672,76 @@ class VirtualBatteryService:
         # Use InternalFailure to indicate missing data sources
         self._dbusservice.add_path("/Alarms/InternalFailure", 0)
 
+    def _source_freshness(self, source, complete, sampled, timeout, mqtt_chain):
+        """Keep source sample age separate from the time of this local read."""
+        source.sample_age = None
+        metadata_present = any(
+            value is not None for value in (complete, sampled, timeout)
+        )
+        fresh = not metadata_present and not mqtt_chain
+        if (
+            complete == 1
+            and sampled is not None
+            and timeout is not None
+            and timeout > 0
+        ):
+            source.sample_age = monotonic() - sampled
+            fresh = 0 <= source.sample_age < timeout
+        return fresh
+
     def _read_source(self, source: SourceStatus) -> bool:
         """Read data from a source and update its status. Returns True if data is valid."""
-        connected = self.dbus_reader.get_value(source.service, "/Connected")
-        voltage = self.dbus_reader.get_value(source.service, PATH_DC_VOLTAGE)
-        current = self.dbus_reader.get_value(source.service, PATH_DC_CURRENT)
-        soc = self.dbus_reader.get_value(source.service, "/Soc")
-        power = self.dbus_reader.get_value(source.service, PATH_DC_POWER)
+        if not source.service:
+            return False
+        self.dbus_reader.invalidate_source(source.service)
+        snapshot = self.dbus_reader.get_snapshot(source.service)
+        mqtt_chain = source.service.rsplit(".", 1)[-1].startswith("mqtt_chain")
+        if snapshot is not None:
+            get_value = snapshot.get
+        elif mqtt_chain:
+            # Do not assemble an atomic MQTT frame from separate D-Bus replies.
+            get_value = {}.get
+        else:
+            # Native Venus services may expose only individual BusItems.
+            def get_value(path):
+                return self.dbus_reader.get_value(source.service, path)
+
+        connected = get_value(PATH_CONNECTED)
+        voltage = get_value(PATH_DC_VOLTAGE)
+        current = get_value(PATH_DC_CURRENT)
+        soc = get_value("/Soc")
+        power = get_value(PATH_DC_POWER)
+        complete = get_value(PATH_DATA_COMPLETE)
+        sampled = get_value("/Info/LastMeasurementMonotonic")
+        timeout = get_value("/Info/DataTimeout")
+        fresh = self._source_freshness(source, complete, sampled, timeout, mqtt_chain)
 
         # A registered service can retain old values while reporting offline.
         # Missing/invalid data must not remain eligible for subtraction.
         if (
             connected == 1
+            and fresh
             and voltage is not None
+            and voltage > 0
             and current is not None
             and math.isfinite(voltage)
             and math.isfinite(current)
         ):
             source.voltage = voltage
             source.current = current
-            source.soc = soc if soc is not None and math.isfinite(soc) else None
+            source.soc = (
+                soc
+                if soc is not None and math.isfinite(soc) and 0 <= soc <= 100
+                else None
+            )
             source.power = (
                 power
                 if power is not None and math.isfinite(power)
                 else voltage * current
             )
             source.online = True
-            source.last_seen = time()
+            # This is the time of a local read, never the physical sample time.
+            source.last_read = time()
             return True
         if source.online:
             logger.warning(
@@ -609,91 +780,34 @@ class VirtualBatteryService:
 
         return status, missing, all_online
 
-    def update(self):
-        """Update virtual battery values"""
-        now = time()
-
-        # Read all sources
-        self._read_source(self.smartshunt)
-        for chain in self.chains:
-            self._read_source(chain)
-
-        # Get status
-        status_str, missing_str, all_online = self._get_status_string()
-
-        # Count online/offline modules
-        modules_online = (1 if self.smartshunt.online else 0) + sum(
-            1 for c in self.chains if c.online
+    def _clear_missing_source_values(self, missing_str):
+        """Invalidate derived values when any required current source is unavailable."""
+        logger.debug("Source unavailable - cannot calculate virtual battery")
+        self._dbusservice[PATH_CONNECTED] = 0
+        self._dbusservice["/Io/AllowToCharge"] = None
+        self._dbusservice["/Io/AllowToDischarge"] = None
+        self._dbusservice[PATH_DC_VOLTAGE] = None
+        self._dbusservice[PATH_DC_CURRENT] = None
+        self._dbusservice[PATH_DC_POWER] = None
+        self._dbusservice["/Soc"] = None
+        for path in (
+            PATH_CAPACITY,
+            PATH_CONSUMED_AMPHOURS,
+            PATH_TIME_TO_GO,
+            PATH_MIN_CELL_VOLTAGE,
+            PATH_MAX_CELL_VOLTAGE,
+            PATH_VOLTAGE_SUM,
+            PATH_VOLTAGE_DIFF,
+        ):
+            self._dbusservice[path] = None
+        for index in range(1, CELLS_PER_CHAIN + 1):
+            self._dbusservice[f"/Voltages/Cell{index}"] = None
+        self._dbusservice[PATH_CUSTOM_NAME] = (
+            f"{self.product_name} [Missing: {missing_str}]"
         )
-        modules_offline = (1 if not self.smartshunt.online else 0) + sum(
-            1 for c in self.chains if not c.online
-        )
 
-        # Update status info
-        self._dbusservice["/System/NrOfModulesOnline"] = modules_online
-        self._dbusservice["/System/NrOfModulesOffline"] = modules_offline
-        self._dbusservice["/Info/SourceStatus"] = status_str
-        self._dbusservice["/Info/MissingSources"] = missing_str
-        self._dbusservice["/Info/DataComplete"] = 1 if all_online else 0
-
-        # Don't set InternalFailure alarm for missing chains - just show in status
-        # Only set alarm if SmartShunt is missing (critical)
-        self._dbusservice["/Alarms/InternalFailure"] = 0
-
-        # Log status periodically (every 60 seconds)
-        if now - self.last_status_log > 60.0:
-            self.last_status_log = now
-            if not all_online:
-                logger.warning("Missing sources: %s", missing_str)
-            else:
-                logger.info("All sources online")
-
-        # Every current source is required: omitting one attributes its current
-        # to the virtual chain and produces a false remaining capacity estimate.
-        if not all_online:
-            logger.debug("Source unavailable - cannot calculate virtual battery")
-            self._dbusservice["/Connected"] = 0
-            self._dbusservice[PATH_DC_VOLTAGE] = None
-            self._dbusservice[PATH_DC_CURRENT] = None
-            self._dbusservice[PATH_DC_POWER] = None
-            self._dbusservice["/Soc"] = None
-            for path in (
-                "/Capacity",
-                "/ConsumedAmphours",
-                "/TimeToGo",
-                "/System/MinCellVoltage",
-                "/System/MaxCellVoltage",
-                "/Voltages/Sum",
-                "/Voltages/Diff",
-            ):
-                self._dbusservice[path] = None
-            for index in range(1, CELLS_PER_CHAIN + 1):
-                self._dbusservice[f"/Voltages/Cell{index}"] = None
-            self._dbusservice["/CustomName"] = (
-                f"{self.product_name} [Missing: {missing_str}]"
-            )
-            return
-
-        self._dbusservice["/Connected"] = 1
-
-        # Build chain inputs from online sources
-        chains = [
-            {
-                "voltage": c.voltage,
-                "current": c.current,
-                "soc": c.soc,
-            }
-            for c in self.chains
-            if c.online
-        ]
-
-        # Pure calculator
-        calc = calculate_virtual_battery(
-            self.smartshunt.voltage,
-            self.smartshunt.current,
-            chains,
-            self.chain_capacity,
-        )
+    def _publish_calculation(self, calc):
+        """Publish the complete derived snapshot before marking its data ready."""
         virtual_voltage = calc["voltage"]
         virtual_current = calc["current"]
         virtual_power = calc["power"]
@@ -717,36 +831,108 @@ class VirtualBatteryService:
         self._dbusservice["/Soc"] = (
             round(virtual_soc, 1) if virtual_soc is not None else None
         )
-        self._dbusservice["/Capacity"] = (
+        self._dbusservice[PATH_CAPACITY] = (
             round(remaining_capacity, 1) if remaining_capacity is not None else None
         )
-        self._dbusservice["/ConsumedAmphours"] = (
+        self._dbusservice[PATH_CONSUMED_AMPHOURS] = (
             round(self.consumed_ah, 1) if self.consumed_ah is not None else None
         )
 
         # TimeToGo computed by calculate_virtual_battery()
-        self._dbusservice["/TimeToGo"] = time_to_go
+        self._dbusservice[PATH_TIME_TO_GO] = time_to_go
 
         if cell_voltage:
-            self._dbusservice["/System/MinCellVoltage"] = round(cell_voltage, 3)
-            self._dbusservice["/System/MaxCellVoltage"] = round(cell_voltage, 3)
-            self._dbusservice["/Voltages/Sum"] = (
+            self._dbusservice[PATH_MIN_CELL_VOLTAGE] = round(cell_voltage, 3)
+            self._dbusservice[PATH_MAX_CELL_VOLTAGE] = round(cell_voltage, 3)
+            self._dbusservice[PATH_VOLTAGE_SUM] = (
                 round(virtual_voltage, 2) if virtual_voltage is not None else None
             )
-            self._dbusservice["/Voltages/Diff"] = (
+            self._dbusservice[PATH_VOLTAGE_DIFF] = (
                 0.0  # Virtual battery has no cell difference
             )
             # Set all 16 cells to estimated average voltage (dbus-serialbattery format)
             for i in range(1, 17):
                 self._dbusservice[f"/Voltages/Cell{i}"] = round(cell_voltage, 3)
 
+        # Publish readiness last, after the complete derived snapshot is visible.
+        # A subtraction is telemetry, not evidence of physical BMS permission.
+        self._dbusservice[PATH_DATA_COMPLETE] = 1
+        self._dbusservice[PATH_CONNECTED] = 1
+        return virtual_voltage, virtual_current, virtual_soc
+
+    def update(self):
+        """Update virtual battery values"""
+        now = time()
+
+        # Read all sources
+        self._rediscover_missing_smartshunt()
+        self._read_source(self.smartshunt)
+        for chain in self.chains:
+            self._read_source(chain)
+
+        # Get status
+        status_str, missing_str, all_online = self._get_status_string()
+
+        # Count online/offline modules
+        modules_online = (1 if self.smartshunt.online else 0) + sum(
+            1 for c in self.chains if c.online
+        )
+        modules_offline = (1 if not self.smartshunt.online else 0) + sum(
+            1 for c in self.chains if not c.online
+        )
+
+        # Update status info
+        self._dbusservice["/System/NrOfModulesOnline"] = modules_online
+        self._dbusservice["/System/NrOfModulesOffline"] = modules_offline
+        self._dbusservice["/Info/SourceStatus"] = status_str
+        self._dbusservice["/Info/MissingSources"] = missing_str
+        if not all_online:
+            self._dbusservice[PATH_DATA_COMPLETE] = 0
+
+        # Don't set InternalFailure alarm for missing chains - just show in status
+        # Only set alarm if SmartShunt is missing (critical)
+        self._dbusservice["/Alarms/InternalFailure"] = 0
+
+        # Log status periodically (every 60 seconds)
+        if now - self.last_status_log > 60.0:
+            self.last_status_log = now
+            if not all_online:
+                logger.warning("Missing sources: %s", missing_str)
+            else:
+                logger.info("All sources online")
+
+        # Every current source is required: omitting one attributes its current
+        # to the virtual chain and produces a false remaining capacity estimate.
+        if not all_online:
+            self._clear_missing_source_values(missing_str)
+            return
+
+        # Build chain inputs from online sources
+        chains = [
+            {
+                "voltage": c.voltage,
+                "current": c.current,
+                "soc": c.soc,
+            }
+            for c in self.chains
+        ]
+
+        # Pure calculator
+        calc = calculate_virtual_battery(
+            self.smartshunt.voltage,
+            self.smartshunt.current,
+            chains,
+            self.chain_capacity,
+        )
+        virtual_voltage, virtual_current, virtual_soc = self._publish_calculation(calc)
+
         # Update CustomName to show status when sources missing
         if not all_online:
-            self._dbusservice["/CustomName"] = (
+            self._dbusservice[PATH_CUSTOM_NAME] = (
                 f"{self.product_name} [Missing: {missing_str}]"
             )
         else:
-            self._dbusservice["/CustomName"] = self.product_name
+            self._dbusservice[PATH_CUSTOM_NAME] = self.product_name
 
         # Log debug info
         v_v_str = f"{virtual_voltage:.2f}" if virtual_voltage is not None else "None"
@@ -777,7 +963,7 @@ def main():
         "--chains",
         nargs="*",
         default=None,
-        help="Chain D-Bus service suffixes to subtract (optional; auto-discover if omitted)",
+        help="Required chain suffixes (default: mqtt_chain1 mqtt_chain2; never auto-discovered)",
     )
     parser.add_argument(
         "--instance", type=int, default=514, help="D-Bus device instance (default: 514)"
@@ -803,7 +989,7 @@ def main():
     if args.chains:
         logger.info("Chains to subtract (provided): %s", args.chains)
     else:
-        logger.info("Chains to subtract: auto-discover from D-Bus")
+        logger.info("Required chains: %s", DEFAULT_CHAIN_SUFFIXES)
     logger.info("Chain capacity: %s Ah", args.capacity)
 
     # Setup D-Bus main loop

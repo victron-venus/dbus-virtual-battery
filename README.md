@@ -1,10 +1,15 @@
 # dbus-virtual-battery - Virtual Battery Calculator for Victron Venus OS
 
+[![Fuzzing: RC only](https://img.shields.io/badge/Fuzzing-RC%20only-blue)](docs/fuzzing.md)
+
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15435/badge)](https://www.bestpractices.dev/projects/15435)
+
+
 [![CI](https://github.com/victron-venus/dbus-virtual-battery/actions/workflows/ci.yml/badge.svg)](https://github.com/victron-venus/dbus-virtual-battery/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Release](https://img.shields.io/github/v/release/victron-venus/dbus-virtual-battery)](https://github.com/victron-venus/dbus-virtual-battery/releases)
 [![Downloads](https://img.shields.io/github/downloads/victron-venus/dbus-virtual-battery/total)](https://github.com/victron-venus/dbus-virtual-battery/releases)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.12.x](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![Venus OS](https://img.shields.io/badge/Venus%20OS-3.x-blue)](https://github.com/victronenergy/venus)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)](https://github.com/victron-venus/dbus-virtual-battery)
 [![GitHub watchers](https://img.shields.io/github/watchers/victron-venus/dbus-virtual-battery)](https://github.com/victron-venus/dbus-virtual-battery/watchers)
@@ -20,29 +25,46 @@
 [![Made with Python](https://img.shields.io/badge/Made%20with-Python-1f425f.svg)](https://www.python.org/)
 [![Victron Community](https://img.shields.io/badge/Victron-Community-blue)](https://community.victronenergy.com/)
 
+## Python runtime
+
+Native Venus OS packages target **Python 3.12.x**. The audited Cerbo on Venus OS
+v3.75 reports Python **3.12.13**; the [official Venus OS v3.79 manifest](https://updates.victronenergy.com/feeds/venus/release/sdk/venus-scarthgap-x86_64-arm-cortexa8hf-neon-toolchain-v3.79.target.manifest)
+also ships 3.12.13. Local development and CI use `.python-version` / Python
+3.12.13. Package metadata accepts 3.12 patch updates and rejects other minor
+versions until they have been validated. Use the firmware's system interpreter
+and its matching D-Bus/GI libraries on the device; do not replace the OS Python.
+
 ## Overview
 
 The dbus-virtual-battery service creates a virtual battery by calculating values from a SmartShunt minus other battery chains on the D-Bus. This is used for battery chains without a physical BMS (Battery Management System) where you want to estimate their combined state by subtracting measured chains from the total system measurement.
 
+## Black-start recovery update (2.7.9)
+
+The service starts unavailable, waits for every configured input, and automatically
+discovers a delayed SmartShunt. A missing chain never becomes additional virtual
+current or a fabricated zero. MQTT inputs require the updated driver's coherent
+snapshot and measurement-age metadata; deploy that driver before this update.
+Configure `chains` before upgrading if the installation does not use the default
+`mqtt_chain1 mqtt_chain2`. This telemetry update does not replace a physical BMS
+or independent power for the GX device.
+
 ## Auto-Discovery Features
 
 ### SmartShunt Auto-Discovery
-- Automatically discovers all SmartShunt services on D-Bus matching patterns (`ttyUSB*`, `ttyACM*`, `ve_bus`, `ve.can`, `smartshunt`, `shunt`)
+- Discovers SmartShunts by a `/ProductName` containing `shunt`; a serial port name alone is not sufficient
 - Uses the first discovered SmartShunt by default (index 0)
 - `--smartshunt-index 1` selects the second discovered SmartShunt when starting the service directly; SetupHelper passes `smartshuntIndex` through the same option. An explicit `--smartshunt` suffix takes precedence.
 - Configure which SmartShunt to use via `setupOptions/smartshuntIndex` (zero-based index)
 
-### Chain Auto-Discovery
-- Automatically discovers ALL battery services on D-Bus
-- Excludes:
-  - `virtual_chain` (the virtual battery service itself)
-  - The selected SmartShunt service
-- All remaining battery services are treated as chains to subtract from the SmartShunt
+### Required Chains
+- Requires `mqtt_chain1` and `mqtt_chain2` by default, even when absent at startup
+- Uses only the configured chain list; other battery services are never added automatically
+- Waits for every required source before publishing derived measurements, and recovers automatically when delayed sources appear
 
 ### Manual Override
 SmartShunt selection is configurable through SetupHelper; explicit source lists are available through the runtime CLI:
 - `setupOptions/smartshuntIndex`: Select which SmartShunt to use (if multiple found)
-- `--chains mqtt_chain1 mqtt_chain2`: Specify exact chain suffixes in a custom runtime launcher. The bundled SetupHelper script does not read a `setupOptions/chains` file; reinstalling regenerates its default launcher.
+- `--chains mqtt_chain1 mqtt_chain2`: Declare every required chain, including sources currently offline. These are also the defaults. SetupHelper reads a whitespace-separated list from `/data/setupOptions/dbus-virtual-battery/chains` and preserves it when regenerating the launcher.
 
 ## Configuration Options
 
@@ -51,6 +73,7 @@ The service is configured via SetupHelper using files in `/data/setupOptions/dbu
 | Option File | Default | Description |
 |-------------|---------|-------------|
 | `smartshuntIndex` | `0` | Index of SmartShunt to use when multiple are found (0 = first) |
+| `chains` | `mqtt_chain1 mqtt_chain2` | Whitespace-separated service suffixes of every required measured chain |
 | `enableVirtual` | `true` | Enable virtual battery (should remain true for this package) |
 | `chainCapacity` | `280` | Chain capacity in Ah (used for Ah calculated properties) |
 | `instance` | `514` | D-Bus device instance |
@@ -61,7 +84,7 @@ The service is configured via SetupHelper using files in `/data/setupOptions/dbu
 ### Default Configuration (Recommended)
 ```bash
 # Auto-discover first SmartShunt
-# Auto-discover all chains (excluding virtual_chain and SmartShunt)
+# Require mqtt_chain1 and mqtt_chain2, including when they start later
 # Uses instance 514, capacity 280Ah, product name "Virtual Battery Chain 3"
 ```
 
@@ -72,7 +95,7 @@ echo "1" > /data/setupOptions/dbus-virtual-battery/smartshuntIndex
 ```
 
 ### Manual Chain Specification
-For a separately maintained runtime launcher, add `--chains mqtt_chain1 mqtt_chain2` to its Python command. The arguments are space-separated service suffixes. Do not start a second process alongside the supervised service. The bundled SetupHelper configuration retains automatic chain discovery.
+Set `/data/setupOptions/dbus-virtual-battery/chains` to the space-separated service suffixes for your installation before reinstalling. A custom launcher can pass the same list with `--chains`. Do not start a second process alongside the supervised service. Chain membership never follows the subset of services visible during boot.
 
 ### Custom Capacity
 ```bash
@@ -81,6 +104,12 @@ echo "400" > /data/setupOptions/dbus-virtual-battery/chainCapacity
 ```
 
 ## System Architecture
+
+The service reads the SmartShunt and the configured battery chains over D-Bus.
+It subtracts the chain currents from the SmartShunt's total current, averages
+the chains' voltage and state of charge, and publishes the resulting virtual
+battery on D-Bus for the Victron interface.
+Required inputs must be present and fresh before dependent values are available.
 
 ```mermaid
 graph LR
@@ -94,6 +123,10 @@ graph LR
 
 The virtual battery service appears on D-Bus as:
 `com.victronenergy.battery.virtual_chain`
+
+The diagram is also described in the paragraph above. Installation and monitoring
+have text-based instructions below; see [accessibility](docs/accessibility.md)
+for interface boundaries and reporting barriers.
 
 ## Installation
 
@@ -121,6 +154,20 @@ The virtual battery service appears on D-Bus as:
 2. **Install**
    - PackageManager → dbus-virtual-battery → Install
 
+For keyboard-only administration, the same SetupHelper installation action can
+be invoked from a terminal after the signed runtime archive has been
+[verified](docs/release-signatures.md), extracted into
+`/data/dbus-virtual-battery/`, and configured as above. SetupHelper and the
+shared-helper dependency must already be installed:
+
+```bash
+scriptAction=INSTALL /data/dbus-virtual-battery/setup
+```
+
+This is an installation command that changes the active service; use the
+ordinary maintenance and backup procedure. To read options without starting
+another service, use `python3 -B /data/dbus-virtual-battery/dbus-virtual-battery.py --help`.
+
 ### How PackageManager Works
 
 PackageManager discovers packages by scanning `/data/` for directories containing both a `version` file and a `setup` script. The `setup` script (sourced from this repo) is executed with the `INSTALL` action by SetupHelper, which:
@@ -131,7 +178,8 @@ PackageManager discovers packages by scanning `/data/` for directories containin
 ## Configuration Notes
 
 - **SmartShunt Selection**: When multiple SmartShunts are present, use `smartshuntIndex` to select which one to use (0-based indexing)
-- **Chain Selection**: By default, all discovered battery chains (excluding virtual_chain and SmartShunt) are used. An explicit list requires the runtime `--chains` arguments in a custom launcher; SetupHelper does not consume `setupOptions/chains`.
+- **Chain Selection**: The default required inputs are `mqtt_chain1 mqtt_chain2`. Installations using different names or counts must set SetupHelper `chains` or CLI `--chains` before upgrading. No other battery service is added automatically. A missing source keeps derived measurements unavailable. SmartShunt discovery retries when it starts late, never substitutes a random battery, and retains the selected identity through temporary outages.
+- **Freshness**: `mqtt_chain*` sources require `/Info/LastMeasurementMonotonic`, `/Info/DataTimeout`, and `/Info/DataComplete` from the updated MQTT driver and are read as one D-Bus `GetItems` snapshot. Install the MQTT driver update first. Frozen publishers expire even if D-Bus still responds. Native SmartShunt services without this metadata retain their own `/Connected` contract; local reads are not described as new physical samples. Any source that publishes freshness metadata must provide the complete, valid contract: partial metadata or an explicit incomplete/stale status cannot be ignored just because the service has a different name. Virtual `/Io/AllowToCharge` and `/Io/AllowToDischarge` remain unknown because derived measurements do not establish physical BMS permission.
 - **Capacity Setting**: The `chainCapacity` option sets the amp-hour capacity used for calculating Ah-related properties. Set this to match your actual battery bank capacity.
 - **Service Management**: After installation, use Venus OS daemontools: `svc -d /service/dbus-virtual-chain` to stop, `svc -u /service/dbus-virtual-chain` to start, and `svc -t /service/dbus-virtual-chain` to restart the process
 
@@ -144,8 +192,8 @@ Once installed and running, the virtual battery will appear in:
 
 ## Dependencies
 
-- Venus OS 2.8 or later
-- Python 3.11+
+- Venus OS with the system Python 3.12 interpreter
+- Python 3.12.x
 - velib_python (included with Venus OS)
 - dbus-python
 - Either the separately installed `dbus_shared` package or the compatible `dbus_mqtt_battery` package already used by existing Venus installations. The helper must be importable; this repository does not bundle it. Errors inside an installed helper remain visible instead of being silently replaced.
@@ -208,9 +256,9 @@ file-copy helper; running it from `/data/dbus-virtual-battery` is supported,
 but SetupHelper still performs service registration. Logs use native `multilog`
 with four rotated 25 KB files plus the current file.
 
-Version 2.7.5 completes SetupHelper's installed-version bookkeeping. Start it
-after the intended SmartShunt and MQTT chains are available: default source
-discovery occurs at startup, so installation order must preserve that topology.
+Version 2.7.5 completes SetupHelper's installed-version bookkeeping. The current
+service retries delayed SmartShunt discovery and retains the required chain
+list through source outages; it no longer requires sources to start first.
 
 Calculator tests load the actual production function; no copied implementation
 is used as the test subject. Separate source-loss regressions exercise the
@@ -220,5 +268,22 @@ Version 2.7.6 uses monotonic time for the reader's one-second cache and
 five-second reconnect interval, and clears cached values when the connection
 changes. Wall-clock corrections therefore cannot extend cached source validity
 or suppress transport recovery. These reader safeguards do not replace an
-upstream service's own freshness reporting: `/Connected=1` with finite retained
-values is indistinguishable from a new physical measurement on this interface.
+upstream service's own freshness reporting. The current service additionally
+checks MQTT measurement timestamps; native devices still own their `/Connected`
+contract.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for reports, development checks and pull requests,
+[SECURITY.md](SECURITY.md) for private vulnerability reporting and deployment trust boundaries,
+and the [OpenSSF evidence index](docs/openssf-evidence.md) for assessment references and remaining verification.
+
+## Project maintenance and assurance
+
+See [contributing and local checks](CONTRIBUTING.md), [governance and continuity](GOVERNANCE.md), [code of conduct](CODE_OF_CONDUCT.md), [maintenance roadmap](ROADMAP.md), [security reporting](SECURITY.md), [security assurance](docs/security-assurance.md), [runtime hardening](docs/runtime-hardening.md), and [quality/build evidence](docs/quality-and-build.md). The [OpenSSF evidence index](docs/openssf-evidence.md) distinguishes verified evidence from remaining requirements.
+
+## Release-candidate fuzzing
+
+The target calls calculate_virtual_battery from the deployed single-file service with synthetic IEEE-754 measurements and capacity. Derived values must be finite or absent, SoC bounded and time-to-go capped. Import-only D-Bus shims fail immediately if invoked. The production calculation is not copied or replaced, and no bus is opened.
+
+[RC-only fuzzing policy, local reproduction and failure handling](docs/fuzzing.md).
