@@ -77,13 +77,15 @@ class FuzzSafetyContracts(unittest.TestCase):
                 + repr(list(environment))
                 + "}))"
             )
+            probe = root / "probe.py"
+            probe.write_text(code)
             output = root / "run.log"
             with (
                 patch.dict(os.environ, environment),
                 patch.object(fuzz.subprocess, "Popen", side_effect=namespace_stub),
             ):
                 result, _ = fuzz.execute(
-                    [sys.executable, "-c", code], root, output, 20, True
+                    [sys.executable, "probe.py"], root, output, 20, True
                 )
             self.assertEqual(result, 0)
             observed = json.loads(output.read_text())
@@ -112,9 +114,13 @@ class FuzzSafetyContracts(unittest.TestCase):
                 return real_popen(command[command.index("/usr/bin/env") :], **kwargs)
 
             output = root / "run.log"
+            # A reviewed command is an argv array of literal tokens; the
+            # interpreter program lives in a file, as in the toolkit contract.
+            probe = root / "probe.py"
+            probe.write_text("import sys; print(sys.prefix)")
             with patch.object(fuzz.subprocess, "Popen", side_effect=namespace_stub):
                 code, _ = fuzz.execute(
-                    [".fuzz-venv/bin/python", "-c", "import sys; print(sys.prefix)"],
+                    [".fuzz-venv/bin/python", "probe.py"],
                     root,
                     output,
                     20,
@@ -277,7 +283,7 @@ class FuzzSafetyContracts(unittest.TestCase):
             fuzz.verify_report(root, root, "owner/repo", "a" * 40, 42, 2)
             for key, value in (
                 ("source_sha", "b" * 40),
-                ("run_attempt", 1),
+                ("run_attempt", 3),
                 ("targets", []),
                 ("targets", [{"name": "parse", "seconds": 60, "exit_code": False}]),
                 ("status", "failed"),
