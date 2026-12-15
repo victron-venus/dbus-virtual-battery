@@ -37,7 +37,7 @@ wheels = [
 
 [[package]]
 name = "dbus-virtual-battery"
-version = "2.7.16"
+version = "0.0.0+state"
 source = { virtual = "." }
 
 [package.optional-dependencies]
