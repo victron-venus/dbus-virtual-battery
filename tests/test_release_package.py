@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 
 # Reviewed test harness: fixed commands and isolated fixture paths; no shell interpolation.
 import subprocess  # nosec B404
@@ -11,26 +12,45 @@ from pathlib import Path
 
 import pytest
 
+from scripts import version_plan
 from scripts.build_release import build_archive
 
 ROOT = Path(__file__).resolve().parents[1]
-TAG = (ROOT / "version").read_text().strip()
+TAG = "v" + (ROOT / "version").read_text().strip().removeprefix("v")
 
 
-def test_archive_contains_the_versioned_runtime(tmp_path):
+@pytest.fixture()
+def staged(tmp_path):
+    """Return the tree the release workflow packages: the base stamped over placeholders."""
+    root = tmp_path / "tree"
+    shutil.copytree(
+        ROOT,
+        root,
+        ignore=shutil.ignore_patterns(".git", ".venv*", "__pycache__", "*.pyc", "release-dist"),
+    )
+    policy = json.loads((root / ".release-policy.json").read_text())
+    version_plan.sync_versions(
+        root,
+        policy,
+        version_plan.create_plan(TAG.removeprefix("v"), "stable", None, "0" * 40, policy),
+    )
+    return root
+
+
+def test_archive_contains_the_versioned_runtime(staged, tmp_path):
     """Verify archived bytes, reproducibility, installer mode and extracted imports."""
-    archive = build_archive(ROOT, TAG, tmp_path)
+    archive = build_archive(staged, TAG, tmp_path)
     assert (
-        f'version = "{TAG.removeprefix("v")}"' in (ROOT / "pyproject.toml").read_text()
+        f'version = "{TAG.removeprefix("v")}"' in (staged / "pyproject.toml").read_text()
     )
     first_bytes = archive.read_bytes()
     checksum = archive.with_suffix(".gz.sha256").read_text().split()[0]
     assert hashlib.sha256(first_bytes).hexdigest() == checksum
-    assert build_archive(ROOT, TAG, tmp_path).read_bytes() == first_bytes
+    assert build_archive(staged, TAG, tmp_path).read_bytes() == first_bytes
     with tarfile.open(archive) as package:
         assert set(package.getnames()) == {
             f"dbus-virtual-battery/{name}"
-            for name in json.loads((ROOT / ".release-package.json").read_text())[
+            for name in json.loads((staged / ".release-package.json").read_text())[
                 "include"
             ]
         }
