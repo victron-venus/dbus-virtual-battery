@@ -26,13 +26,17 @@ def staged(tmp_path):
     shutil.copytree(
         ROOT,
         root,
-        ignore=shutil.ignore_patterns(".git", ".venv*", "__pycache__", "*.pyc", "release-dist"),
+        ignore=shutil.ignore_patterns(
+            ".git", ".venv*", "__pycache__", "*.pyc", "release-dist"
+        ),
     )
     policy = json.loads((root / ".release-policy.json").read_text())
     version_plan.sync_versions(
         root,
         policy,
-        version_plan.create_plan(TAG.removeprefix("v"), "stable", None, "0" * 40, policy),
+        version_plan.create_plan(
+            TAG.removeprefix("v"), "stable", None, "0" * 40, policy
+        ),
     )
     return root
 
@@ -41,7 +45,8 @@ def test_archive_contains_the_versioned_runtime(staged, tmp_path):
     """Verify archived bytes, reproducibility, installer mode and extracted imports."""
     archive = build_archive(staged, TAG, tmp_path)
     assert (
-        f'version = "{TAG.removeprefix("v")}"' in (staged / "pyproject.toml").read_text()
+        f'version = "{TAG.removeprefix("v")}"'
+        in (staged / "pyproject.toml").read_text()
     )
     first_bytes = archive.read_bytes()
     checksum = archive.with_suffix(".gz.sha256").read_text().split()[0]
