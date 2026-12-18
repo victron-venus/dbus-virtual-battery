@@ -1,17 +1,29 @@
+# Vendored release toolkit; change the toolkit source, then render again.
+# ruff: noqa
+# mypy: ignore-errors
+# pylint: skip-file
+# fmt: off
 """Exercise the vendored fuzz safety boundary in the consumer coverage suite.
 
 These consumer integration cases exercise the public toolkit contracts. Native
 Atheris replay remains in the deterministic preflight CI job; these tests verify
 that invalid evidence and unsafe inputs fail before any campaign can run.
+
+Rendered by the toolkit into `tests/test_fuzz_preflight_contracts.py`: change
+this contract in
+venus-os-ci-toolkit `templates/fuzz-contracts/test_fuzz_preflight_contracts.py.template`
+and render the tree again. The `.template` suffix keeps a copy of another
+repository's suite out of this project's own Python analysis, where it would be
+duplicate code by construction. A namespace wrapper is a property of the runner,
+not of this checkout, so every isolation case below drives the mode the runner
+reports instead of asking the host whether it has one.
 """
 
 import copy
 import hashlib
 import json
 import os
-
-# Only fixed local interpreter arguments are used; no shell is enabled.
-import subprocess  # nosec B404
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,8 +34,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-import fuzz_python_preflight as python_preflight
-import release_fuzz as fuzz
+import fuzz_python_preflight as python_preflight  # noqa: E402
+import release_fuzz as fuzz  # noqa: E402
 
 
 def policy():
@@ -52,10 +64,38 @@ def config():
     }
 
 
+def rc_dispatch(root):
+    """A manifest and an RC dispatch event, so a campaign case states only itself."""
+    (root / ".github").mkdir()
+    manifest = config()
+    manifest["setup"] = []
+    (root / fuzz.MANIFEST).write_text(json.dumps(manifest))
+    event = root / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "inputs": {"channel": "rc"},
+                "repository": {
+                    "private": False,
+                    "full_name": "owner/repo",
+                    "default_branch": "main",
+                },
+            }
+        )
+    )
+    return {
+        "GITHUB_EVENT_PATH": str(event),
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_SHA": "a" * 40,
+        "GITHUB_RUN_ID": "42",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }
+
+
 class FuzzSafetyContracts(unittest.TestCase):
-    def test_isolated_environment_retains_jdk_location_without_ambient_jvm_options(
-        self,
-    ):
+    def test_isolated_environment_retains_jdk_location_without_ambient_jvm_options(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             real_popen = subprocess.Popen
@@ -69,33 +109,28 @@ class FuzzSafetyContracts(unittest.TestCase):
                 "JAVA_HOME": "/synthetic/jdk-17",
                 "JAVA_TOOL_OPTIONS": "-Xmx99g",
                 "JDK_JAVA_OPTIONS": "--invalid-option",
-                # Synthetic sentinel verifies that credentials are stripped.
-                "GH_TOKEN": "synthetic-test-value",  # nosec B105
+                "GH_TOKEN": "synthetic-test-value",
             }
-            code = (
-                "import json,os; print(json.dumps({k:os.environ.get(k) for k in "
-                + repr(list(environment))
-                + "}))"
-            )
             probe = root / "probe.py"
-            probe.write_text(code)
+            probe.write_text(
+                "import json, os\n"
+                f"print(json.dumps({{k: os.environ.get(k) for k in {list(environment)!r}}}))\n"
+            )
             output = root / "run.log"
             with (
                 patch.dict(os.environ, environment),
+                patch.object(fuzz, "_ISOLATION", {"mode": "sudo"}),
                 patch.object(fuzz.subprocess, "Popen", side_effect=namespace_stub),
             ):
-                result, _ = fuzz.execute(
-                    [sys.executable, "probe.py"], root, output, 20, True
-                )
+                result, _ = fuzz.execute([sys.executable, "probe.py"], root, output, 20, True)
             self.assertEqual(result, 0)
-            observed = json.loads(output.read_text())
-            self.assertIsNone(observed.pop("GH_TOKEN"))
             self.assertEqual(
-                observed,
+                json.loads(output.read_text()),
                 {
                     "JAVA_HOME": "/synthetic/jdk-17",
                     "JAVA_TOOL_OPTIONS": None,
                     "JDK_JAVA_OPTIONS": None,
+                    "GH_TOKEN": None,
                 },
             )
 
@@ -113,12 +148,12 @@ class FuzzSafetyContracts(unittest.TestCase):
                 # privileged Linux namespaces on a developer's macOS machine.
                 return real_popen(command[command.index("/usr/bin/env") :], **kwargs)
 
+            (root / "probe.py").write_text("import sys\nprint(sys.prefix)\n")
             output = root / "run.log"
-            # A reviewed command is an argv array of literal tokens; the
-            # interpreter program lives in a file, as in the toolkit contract.
-            probe = root / "probe.py"
-            probe.write_text("import sys; print(sys.prefix)")
-            with patch.object(fuzz.subprocess, "Popen", side_effect=namespace_stub):
+            with (
+                patch.object(fuzz, "_ISOLATION", {"mode": "sudo"}),
+                patch.object(fuzz.subprocess, "Popen", side_effect=namespace_stub),
+            ):
                 code, _ = fuzz.execute(
                     [".fuzz-venv/bin/python", "probe.py"],
                     root,
@@ -131,29 +166,67 @@ class FuzzSafetyContracts(unittest.TestCase):
             self.assertIn("--net", commands[0])
             self.assertIn(f"--setuid={os.getuid()}", commands[0])
 
+    def test_a_host_without_a_namespace_records_it_and_refuses_release_evidence(self):
+        """An unisolated execution is named, and it can never become release evidence."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "probe.py").write_text("import sys\nprint(sys.prefix)\n")
+            output = root / "run.log"
+            launched = []
+            real_popen = subprocess.Popen
+
+            def unisolated_stub(command, **kwargs):
+                launched.append(command)
+                return real_popen(command, **kwargs)
+
+            with (
+                patch.object(fuzz, "_ISOLATION", {"mode": "none"}),
+                patch.object(fuzz.subprocess, "Popen", side_effect=unisolated_stub),
+            ):
+                code, _ = fuzz.execute([sys.executable, "probe.py"], root, output, 20, True)
+            self.assertEqual(code, 0)
+            self.assertNotIn("--net", launched[0])
+            self.assertNotIn("unshare", launched[0])
+            self.assertIn("without network isolation", output.read_text())
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            environment = rc_dispatch(root)
+            with (
+                patch.dict(os.environ, environment),
+                patch.object(fuzz, "_ISOLATION", {"mode": "none"}),
+                patch.object(fuzz, "run_target") as run_target,
+            ):
+                with self.assertRaisesRegex(ValueError, "require a network namespace"):
+                    fuzz.campaign(root, root / "release", "release")
+            run_target.assert_not_called()
+
+    def test_reviewed_commands_are_bounded_literal_argv(self):
+        """Only bounded literal tokens may reach the process launcher."""
+        self.assertEqual(fuzz.reviewed_argv(["go", "test", "-run=^$"]), ["go", "test", "-run=^$"])
+        manifest = config()
+        reviewed = manifest["setup"] + [target["command"] for target in manifest["targets"]]
+        for command in reviewed:
+            self.assertEqual(fuzz.reviewed_argv(command), command)
+        for command in (
+            ["echo", "a b"],
+            ["sh", "-c", "x;y"],
+            ["x", "$(id)"],
+            ["x", "`id`"],
+            ["x", "a&b"],
+            [],
+        ):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                fuzz.reviewed_argv(command)
+
     def test_only_public_default_branch_rc_dispatch_is_accepted(self):
         event = {
             "inputs": {"channel": "rc"},
-            "repository": {
-                "private": False,
-                "full_name": "owner/repo",
-                "default_branch": "main",
-            },
+            "repository": {"private": False, "full_name": "owner/repo", "default_branch": "main"},
         }
-        fuzz.event_contract(
-            event, "workflow_dispatch", "refs/heads/main", "owner/repo", "a" * 40
-        )
-        for name in (
-            "push",
-            "schedule",
-            "pull_request",
-            "pull_request_target",
-            "workflow_run",
-        ):
+        fuzz.event_contract(event, "workflow_dispatch", "refs/heads/main", "owner/repo", "a" * 40)
+        for name in ("push", "schedule", "pull_request", "pull_request_target", "workflow_run"):
             with self.subTest(name=name), self.assertRaises(ValueError):
-                fuzz.event_contract(
-                    event, name, "refs/heads/main", "owner/repo", "a" * 40
-                )
+                fuzz.event_contract(event, name, "refs/heads/main", "owner/repo", "a" * 40)
         for channel in ("beta", "nightly", "stable", None):
             bad = copy.deepcopy(event)
             bad["inputs"]["channel"] = channel
@@ -183,8 +256,9 @@ class FuzzSafetyContracts(unittest.TestCase):
             ("versioning", None),
             ("fuzzing", {"toolkit_ref": "main"}),
         ):
+            config = {**policy(), key: value}
             with self.subTest(key=key), self.assertRaises(ValueError):
-                fuzz.configuration({**policy(), key: value})
+                fuzz.configuration(config)
 
     def test_manifest_rejects_escape_unbounded_commands_and_duplicate_targets(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -210,8 +284,7 @@ class FuzzSafetyContracts(unittest.TestCase):
             invalid.append(bad)
             bad = config()
             bad["targets"] = [
-                {**bad["targets"][0], "name": f"target-{i}", "seconds": 120}
-                for i in range(6)
+                {**bad["targets"][0], "name": f"target-{i}", "seconds": 120} for i in range(6)
             ]
             invalid.append(bad)
             for bad in invalid:
@@ -229,9 +302,7 @@ class FuzzSafetyContracts(unittest.TestCase):
         self.assertFalse(fuzz.exercised("go", "PASS: no fuzz tests to fuzz"))
         self.assertFalse(fuzz.exercised("go", "fuzz: elapsed: 0s, execs: 0"))
         self.assertTrue(
-            fuzz.exercised(
-                "go", "fuzz: elapsed: 3s, execs: 1234 (411/sec), new interesting: 2"
-            )
+            fuzz.exercised("go", "fuzz: elapsed: 3s, execs: 1234 (411/sec), new interesting: 2")
         )
         self.assertTrue(fuzz.exercised("atheris", "Done 49210 runs in 61 second(s)"))
         self.assertFalse(fuzz.exercised("libfuzzer", "Done 0 runs in 0 second(s)"))
@@ -271,9 +342,7 @@ class FuzzSafetyContracts(unittest.TestCase):
                 "run_attempt": 2,
                 "channel": "rc",
                 "private": False,
-                "manifest_sha256": hashlib.sha256(
-                    (root / fuzz.MANIFEST).read_bytes()
-                ).hexdigest(),
+                "manifest_sha256": hashlib.sha256((root / fuzz.MANIFEST).read_bytes()).hexdigest(),
                 "status": "passed",
                 "network": "isolated",
                 "targets": [{"name": "parse", "seconds": 60, "exit_code": 0}],
@@ -281,6 +350,8 @@ class FuzzSafetyContracts(unittest.TestCase):
             path = root / fuzz.REPORT
             path.write_text(json.dumps(report))
             fuzz.verify_report(root, root, "owner/repo", "a" * 40, 42, 2)
+            # An earlier attempt of the same run still qualifies a failed-only
+            # rerun, so the rejected case is an attempt later than this run's.
             for key, value in (
                 ("source_sha", "b" * 40),
                 ("run_attempt", 3),
@@ -307,9 +378,7 @@ class FuzzSafetyContracts(unittest.TestCase):
                         "engine": "atheris",
                         "command": ["python", "fuzz.py"],
                         "seconds": 1,
-                        "instrumentation": [
-                            {"module": "owned", "functions": ["parse"]}
-                        ],
+                        "instrumentation": [{"module": "owned", "functions": ["parse"]}],
                     }
                 ],
             }
@@ -403,10 +472,7 @@ class FuzzSafetyContracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "existing directory"):
                 fuzz.replay_python_target(root, root, target, 100)
             self.assertEqual(
-                fuzz.retain_corpus(root / "absent-go-cache", root / "optional")[
-                    "files"
-                ],
-                0,
+                fuzz.retain_corpus(root / "absent-go-cache", root / "optional")["files"], 0
             )
             source = root / "source"
             source.mkdir()
@@ -429,19 +495,14 @@ class FuzzSafetyContracts(unittest.TestCase):
             (root / "link").symlink_to(root / "empty", target_is_directory=True)
             for name in ("missing", "file", "empty", "link"):
                 with self.subTest(name=name), self.assertRaises(ValueError):
-                    fuzz.retain_corpus(
-                        root / name, root / (name + "-out"), required=True
-                    )
+                    fuzz.retain_corpus(root / name, root / (name + "-out"), required=True)
             (root / "escape").symlink_to(root.parent, target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "outside source"):
                 fuzz.confined(root, "escape")
             (root / "seeds").mkdir()
             (root / "seeds/empty-seed").write_bytes(b"")
             self.assertEqual(
-                fuzz.retain_corpus(root / "seeds", root / "good", required=True)[
-                    "files"
-                ],
-                1,
+                fuzz.retain_corpus(root / "seeds", root / "good", required=True)["files"], 1
             )
             for linked in (root / "file", root / "empty"):
                 link = root / "seeds/linked"
@@ -466,9 +527,7 @@ class FuzzSafetyContracts(unittest.TestCase):
 
             with (
                 patch.object(fuzz, "execute", side_effect=execute),
-                patch.object(
-                    fuzz.subprocess, "check_output", return_value=str(root / "cache")
-                ),
+                patch.object(fuzz.subprocess, "check_output", return_value=str(root / "cache")),
             ):
                 report = fuzz.run_target(
                     root,
@@ -483,24 +542,16 @@ class FuzzSafetyContracts(unittest.TestCase):
             self.assertEqual(report["executions"], 23)
             self.assertEqual(report["generated_corpus"]["files"], 1)
             self.assertTrue(
-                (
-                    root / "parse/go-generated-corpus/example/FuzzParse/interesting"
-                ).is_file()
+                (root / "parse/go-generated-corpus/example/FuzzParse/interesting").is_file()
             )
 
     def test_libfuzzer_metrics_use_completed_engine_work(self):
         result = fuzz.engine_metrics(
-            "atheris",
-            "#123 DONE cov: 10 ft: 20 corp: 3/10b\nDone 123 runs in 1 second(s)",
+            "atheris", "#123 DONE cov: 10 ft: 20 corp: 3/10b\nDone 123 runs in 1 second(s)"
         )
         self.assertEqual(
             result,
-            {
-                "engine": "atheris",
-                "executions": 123,
-                "coverage_edges": 10,
-                "coverage_features": 20,
-            },
+            {"engine": "atheris", "executions": 123, "coverage_edges": 10, "coverage_features": 20},
         )
         self.assertEqual(fuzz.engine_metrics("atheris", "no target")["executions"], 0)
 
@@ -508,9 +559,7 @@ class FuzzSafetyContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "engine").mkdir()
-            (root / "engine/go.mod").write_text(
-                "module example.invalid/engine\ngo 1.26\n"
-            )
+            (root / "engine/go.mod").write_text("module example.invalid/engine\ngo 1.26\n")
 
             def execute(_command, _cwd, output, _timeout, _isolated):
                 output.write_text("fuzz: elapsed: 1s, execs: 23, new interesting: 0\n")
@@ -552,22 +601,16 @@ class FuzzSafetyContracts(unittest.TestCase):
             def missing(function):
                 function.__code__ = (lambda: 2).__code__
 
-            with self.assertRaisesRegex(
-                ValueError, "Missing production instrumentation"
-            ):
+            with self.assertRaisesRegex(ValueError, "Missing production instrumentation"):
                 python_preflight.verify_instrumentation(
                     declaration, ROOT, SimpleNamespace(instrument_func=missing)
                 )
             with self.assertRaisesRegex(ValueError, "project-local"):
-                python_preflight.verify_instrumentation(
-                    declaration, ROOT / "other", good
-                )
+                python_preflight.verify_instrumentation(declaration, ROOT / "other", good)
         with self.assertRaisesRegex(ValueError, "not loaded"):
             python_preflight.verify_instrumentation(declaration, ROOT, good)
 
-    def test_preflight_change_selection_is_public_scoped_and_fail_open_on_missing_diff(
-        self,
-    ):
+    def test_preflight_change_selection_is_public_scoped_and_fail_open_on_missing_diff(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             event = root / "event.json"
@@ -575,10 +618,7 @@ class FuzzSafetyContracts(unittest.TestCase):
                 json.dumps(
                     {
                         "repository": {"private": False, "full_name": "o/r"},
-                        "pull_request": {
-                            "base": {"sha": "a" * 40},
-                            "head": {"sha": "b" * 40},
-                        },
+                        "pull_request": {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}},
                     }
                 )
             )
@@ -597,36 +637,30 @@ class FuzzSafetyContracts(unittest.TestCase):
                     (b"scripts/change_scope.py\0", True),
                     (b"app2/parser.py\0", False),
                 ):
-                    with patch.object(
-                        fuzz.subprocess, "check_output", return_value=paths
-                    ):
+                    with patch.object(fuzz.subprocess, "check_output", return_value=paths):
                         self.assertEqual(
-                            fuzz.preflight_needed(root, {"preflight-paths": ["app"]}),
-                            expected,
+                            fuzz.preflight_needed(root, {"preflight-paths": ["app"]}), expected
                         )
                 with patch.object(
                     fuzz.subprocess,
                     "check_output",
                     side_effect=subprocess.CalledProcessError(1, "git"),
                 ):
-                    self.assertTrue(
-                        fuzz.preflight_needed(root, {"preflight-paths": ["app"]})
-                    )
+                    self.assertTrue(fuzz.preflight_needed(root, {"preflight-paths": ["app"]}))
                 with patch.object(fuzz.subprocess, "check_output") as query:
-                    self.assertTrue(
-                        fuzz.preflight_needed(root, {"preflight-paths": ["."]})
-                    )
+                    self.assertTrue(fuzz.preflight_needed(root, {"preflight-paths": ["."]}))
                     query.assert_not_called()
-                event.write_text(
-                    json.dumps({"repository": {"private": True, "full_name": "o/r"}})
-                )
+                event.write_text(json.dumps({"repository": {"private": True, "full_name": "o/r"}}))
                 with self.assertRaisesRegex(ValueError, "public repository"):
                     fuzz.preflight_needed(root, {})
 
     def test_nonpython_preflight_never_runs_campaign_setup(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            with patch.object(fuzz, "execute") as execute:
+            with (
+                patch.object(fuzz, "_ISOLATION", {"mode": "user"}),
+                patch.object(fuzz, "execute") as execute,
+            ):
                 evidence = fuzz.run_preflight(
                     root,
                     root / "preflight",
@@ -634,16 +668,17 @@ class FuzzSafetyContracts(unittest.TestCase):
                     setup=True,
                 )
             execute.assert_not_called()
-            self.assertEqual(evidence, {"python_targets": [], "commands": 0})
+            self.assertEqual(
+                evidence,
+                {"python_targets": [], "commands": 0, "network_isolation": "user"},
+            )
 
     def test_go_version_file_requires_a_confined_existing_regular_file(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / ".github").mkdir()
             (root / "engine").mkdir()
-            (root / "engine/go.mod").write_text(
-                "module example.invalid/engine\ngo 1.26\n"
-            )
+            (root / "engine/go.mod").write_text("module example.invalid/engine\ngo 1.26\n")
             (root / "link").symlink_to(root / "engine/go.mod")
             config = {
                 "schema": 1,
@@ -659,9 +694,7 @@ class FuzzSafetyContracts(unittest.TestCase):
                 ],
             }
             for path in (".", "engine", "missing.mod", "link"):
-                (root / fuzz.MANIFEST).write_text(
-                    json.dumps({**config, "go-version-file": path})
-                )
+                (root / fuzz.MANIFEST).write_text(json.dumps({**config, "go-version-file": path}))
                 with (
                     self.subTest(path=path),
                     self.assertRaisesRegex(ValueError, "existing regular file"),
@@ -694,15 +727,10 @@ class FuzzSafetyContracts(unittest.TestCase):
                         proof = fuzz.replay_python_target(root, root, target, 100)
                         self.assertEqual(proof["executions"], 3)
                         self.assertEqual(
-                            proof,
-                            json.loads(
-                                (root / "parse/instrumentation.json").read_text()
-                            ),
+                            proof, json.loads((root / "parse/instrumentation.json").read_text())
                         )
                     else:
-                        with self.assertRaisesRegex(
-                            ValueError, "positive engine execution"
-                        ):
+                        with self.assertRaisesRegex(ValueError, "positive engine execution"):
                             fuzz.replay_python_target(root, root, target, 100)
 
     def test_every_engine_rejects_empty_declared_corpus_before_execution(self):
@@ -717,13 +745,8 @@ class FuzzSafetyContracts(unittest.TestCase):
                     "command": ["never-executed"],
                     "corpus": "empty",
                 }
-                with (
-                    self.subTest(engine=engine),
-                    patch.object(fuzz, "execute") as execute,
-                ):
-                    with self.assertRaisesRegex(
-                        ValueError, "at least one regular seed"
-                    ):
+                with self.subTest(engine=engine), patch.object(fuzz, "execute") as execute:
+                    with self.assertRaisesRegex(ValueError, "at least one regular seed"):
                         fuzz.run_target(root, root, target)
                     execute.assert_not_called()
 
@@ -736,8 +759,6 @@ class FuzzSafetyContracts(unittest.TestCase):
                 "targets": [{"engine": "atheris", "command": ["python", "harness.py"]}],
             }
             with patch.object(fuzz, "execute") as execute:
-                with self.assertRaisesRegex(
-                    ValueError, "production instrumentation declarations"
-                ):
+                with self.assertRaisesRegex(ValueError, "production instrumentation declarations"):
                     fuzz.run_preflight(root, root / "preflight", data, setup=True)
                 execute.assert_not_called()
