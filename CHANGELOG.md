@@ -1,6 +1,20 @@
 # Changelog
 
-## [2.7.16] - Unreleased
+## [2.7.17] - Unreleased
+
+### Changed
+
+- raise the base version to 2.7.17 so the next publication can be cut; the tree is unchanged from the 2.7.16 release apart from the version line.
+
+### Upgrade
+
+No configuration or data migration is required. Use the existing update procedure and retain the previous release for rollback.
+
+### Security
+
+No security-relevant input changes: certificate and hostname verification stay enabled and the pinned dependency and image inputs are unchanged.
+
+2.7.16] - Unreleased
 
 ### Changed
 
