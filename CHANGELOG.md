@@ -1,6 +1,21 @@
 # Changelog
 
-## [2.7.17] - Unreleased
+## [2.7.18] - Unreleased
+
+### Changed
+
+- chore(deps): update application dependencies (#246)
+- chore(deps): update github actions and reusable workflows (#243)
+
+### Upgrade
+
+TODO(release-owner)
+
+### Security
+
+TODO(release-owner)
+
+## [2.7.17] - 2026-12-20
 
 ### Changed
 
